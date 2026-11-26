@@ -6,9 +6,9 @@ import {
   NodeOperationError,
 } from "n8n-workflow";
 
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { createWriteStream } from "fs";
-import { unlink, writeFile } from "fs/promises";
+import { mkdtemp, rm, writeFile } from "fs/promises";
 import * as http from "http";
 import * as https from "https";
 import { tmpdir } from "os";
@@ -17,7 +17,16 @@ import { promisify } from "util";
 
 const ffprobeStatic = require("ffprobe-static");
 
-const execPromise = promisify(exec);
+const execFilePromise = promisify(execFile);
+
+function runFfprobe(ffprobePath: string, args: string[], filePath: string) {
+  return execFilePromise(ffprobePath, [...args, filePath], {
+    shell: false,
+    timeout: 30_000,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+  });
+}
 
 export class VideoMetadata implements INodeType {
   description: INodeTypeDescription = {
@@ -151,53 +160,38 @@ export class VideoMetadata implements INodeType {
           itemIndex
         ) as string;
 
-        let tempFilePath: string;
-        let shouldCleanup = true;
-
-        if (inputMode === "binaryData") {
-          const binaryPropertyName = this.getNodeParameter(
-            "binaryPropertyName",
-            itemIndex
-          ) as string;
-          const binaryData = this.helpers.assertBinaryData(
-            itemIndex,
-            binaryPropertyName
-          );
-          const binaryDataBuffer = await this.helpers.getBinaryDataBuffer(
-            itemIndex,
-            binaryPropertyName
-          );
-
-          const tempFileName = `video_${Date.now()}_${Math.random()
-            .toString(36)
-            .substring(7)}${binaryData.fileExtension || ".mp4"}`;
-          tempFilePath = join(tmpdir(), tempFileName);
-
-          await writeFile(tempFilePath, binaryDataBuffer);
-        } else {
-          const videoUrl = this.getNodeParameter(
-            "videoUrl",
-            itemIndex
-          ) as string;
-
-          if (!videoUrl || !videoUrl.startsWith("http")) {
-            throw new NodeOperationError(
-              this.getNode(),
-              "Invalid URL provided",
-              { itemIndex }
-            );
-          }
-
-          const urlExtension = getFileExtensionFromUrl(videoUrl) || ".mp4";
-          const tempFileName = `video_${Date.now()}_${Math.random()
-            .toString(36)
-            .substring(7)}${urlExtension}`;
-          tempFilePath = join(tmpdir(), tempFileName);
-
-          await downloadFile(videoUrl, tempFilePath);
-        }
+        const tempDirectory = await mkdtemp(join(tmpdir(), "n8n-video-metadata-"));
+        const tempFilePath = join(tempDirectory, "input");
 
         try {
+          if (inputMode === "binaryData") {
+            const binaryPropertyName = this.getNodeParameter(
+              "binaryPropertyName",
+              itemIndex
+            ) as string;
+            this.helpers.assertBinaryData(itemIndex, binaryPropertyName);
+            const binaryDataBuffer = await this.helpers.getBinaryDataBuffer(
+              itemIndex,
+              binaryPropertyName
+            );
+            await writeFile(tempFilePath, binaryDataBuffer, { mode: 0o600 });
+          } else {
+            const videoUrl = this.getNodeParameter(
+              "videoUrl",
+              itemIndex
+            ) as string;
+
+            if (!videoUrl || !videoUrl.startsWith("http")) {
+              throw new NodeOperationError(
+                this.getNode(),
+                "Invalid URL provided",
+                { itemIndex }
+              );
+            }
+
+            await downloadFile(videoUrl, tempFilePath);
+          }
+
           let result: any;
 
           switch (operation) {
@@ -236,11 +230,7 @@ export class VideoMetadata implements INodeType {
 
           returnData.push(outputItem);
         } finally {
-          if (shouldCleanup) {
-            try {
-              await unlink(tempFilePath);
-            } catch (unlinkError) {}
-          }
+          await rm(tempDirectory, { recursive: true, force: true }).catch(() => {});
         }
       } catch (error) {
         if (this.continueOnFail()) {
@@ -262,7 +252,7 @@ export class VideoMetadata implements INodeType {
 
 function downloadFile(url: string, destPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const file = createWriteStream(destPath);
+    const file = createWriteStream(destPath, { mode: 0o600 });
     const client = url.startsWith("https") ? https : http;
 
     client
@@ -303,16 +293,6 @@ function downloadFile(url: string, destPath: string): Promise<void> {
   });
 }
 
-function getFileExtensionFromUrl(url: string): string | null {
-  try {
-    const pathname = new URL(url).pathname;
-    const match = pathname.match(/\.([a-zA-Z0-9]+)$/);
-    return match ? `.${match[1]}` : null;
-  } catch {
-    return null;
-  }
-}
-
 async function extractFullMetadata(
   context: IExecuteFunctions,
   ffprobePath: string,
@@ -324,9 +304,11 @@ async function extractFullMetadata(
     itemIndex
   ) as boolean;
 
-  const command = `"${ffprobePath}" -v quiet -print_format json -show_format -show_streams "${filePath}"`;
-
-  const { stdout } = await execPromise(command);
+  const { stdout } = await runFfprobe(
+    ffprobePath,
+    ["-v","quiet","-print_format","json","-show_format","-show_streams"],
+    filePath
+  );
   const rawMetadata = JSON.parse(stdout);
 
   const videoStream = rawMetadata.streams?.find(
@@ -431,9 +413,11 @@ async function getDuration(
   ffprobePath: string,
   filePath: string
 ): Promise<any> {
-  const command = `"${ffprobePath}" -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${filePath}"`;
-
-  const { stdout } = await execPromise(command);
+  const { stdout } = await runFfprobe(
+    ffprobePath,
+    ["-v","quiet","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1"],
+    filePath
+  );
   const durationSeconds = parseFloat(stdout.trim());
 
   const hours = Math.floor(durationSeconds / 3600);
@@ -456,9 +440,11 @@ async function getResolution(
   ffprobePath: string,
   filePath: string
 ): Promise<any> {
-  const command = `"${ffprobePath}" -v quiet -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "${filePath}"`;
-
-  const { stdout } = await execPromise(command);
+  const { stdout } = await runFfprobe(
+    ffprobePath,
+    ["-v","quiet","-select_streams","v:0","-show_entries","stream=width,height","-of","csv=s=x:p=0"],
+    filePath
+  );
   const [width, height] = stdout
     .trim()
     .split("x")
